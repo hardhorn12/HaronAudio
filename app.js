@@ -1,5 +1,5 @@
 /* ============================================================
-   HARON AUDIO PLAYER - KIẾN TRÚC MỞ RỘNG & HIỆU NĂNG CAO
+   HARON AUDIO PLAYER - TỐI ƯU HIỆU NĂNG & TIẾN ĐỘ NGHE
 ============================================================ */
 (() => {
   "use strict";
@@ -37,7 +37,13 @@
     { id: "60", label: "60p" },
     { id: "end", label: "Hết tập" }
   ];
+
   const STORAGE_KEY = "pntt-player-state";
+  const STORAGE_VERSION = 2;
+  const SAVE_INTERVAL_MS = 5000;
+  const MAX_PROGRESS_ENTRIES = 1500;
+  const COMPLETE_RATIO = 0.98;
+  const COMPLETE_REMAINING_SEC = 5;
   const BACKGROUND_MANIFEST_URL = "background/manifest.json";
   const DEFAULT_BACKGROUNDS = ["background/tn.jpg"];
 
@@ -57,6 +63,7 @@
     autoNextToggle: $("#autoNextToggle"),
     progressBar: $("#progressBar"),
     progressFill: $("#progressFill"),
+    progressThumbTrack: $("#progressThumbTrack"),
     progressThumb: $("#progressThumb"),
     seekTooltip: $("#seekTooltip"),
     curTimeLabel: $("#curTimeLabel"),
@@ -83,6 +90,9 @@
     bottomSheet: $("#bottomSheet"),
     sheetScrim: $("#sheetScrim"),
     sheetTabs: $("#sheetTabs"),
+    sheetProgressText: $("#sheetProgressText"),
+    sheetProgressPercent: $("#sheetProgressPercent"),
+    sheetProgressFill: $("#sheetProgressFill"),
     sheetSearchInput: $("#sheetSearchInput"),
     searchClearBtn: $("#searchClearBtn"),
     scrollToActiveBtn: $("#scrollToActiveBtn"),
@@ -91,7 +101,7 @@
   };
 
   /* ============================================================
-     STATE & STORAGE
+     STATE & STORAGE (CÓ MIGRATION & CHỐNG GHI TRÙNG)
   ============================================================ */
   const state = {
     part: DEFAULT_PART,
@@ -102,74 +112,225 @@
     autoNext: true,
     currentRate: DEFAULT_RATE,
     timerMode: null,
-    timerIntervalId: null,
-    timerRemainingSec: 0,
+    timerEndAt: 0,
+    timerTimeoutId: null,
+    timerRefreshId: null,
     activeDockTab: "timer",
     playbackToken: 0,
     isLoadingAudio: false,
-    lastSavedSecond: -1,
+    isAudioReady: false,
+    pendingSeek: 0,
     lastSaveAt: 0,
+    lastSavedSignature: "",
+    sheetOpen: false,
+    sheetDirty: true,
     renderedPart: null,
     renderedQuery: null,
-    history: {},
+    renderedRows: new Map(),   // epId -> { row, info, badge, bar, barFill }
+    activeRowId: null,
+    history: {},               // part -> { id, time }
+    progress: {},              // "part:id" -> { t, d, done?, u }
     backgrounds: [...DEFAULT_BACKGROUNDS],
     currentBackground: DEFAULT_BACKGROUNDS[0]
   };
 
+  function progressKey(part, id) {
+    return `${part}:${id}`;
+  }
+
+  function getEpisodeProgress(part, id) {
+    return state.progress[progressKey(part, id)] || null;
+  }
+
+  function isProgressDone(entry) {
+    if (!entry) return false;
+    if (entry.done) return true;
+    if (entry.d > 0 && (entry.t / entry.d >= COMPLETE_RATIO || entry.d - entry.t <= COMPLETE_REMAINING_SEC)) {
+      return true;
+    }
+    return false;
+  }
+
   function readSavedState() {
     try {
-      return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
     } catch {
       return {};
     }
   }
 
+  function hydrateProgressFromSaved(saved) {
+    const progress = {};
+
+    if (saved.progress && typeof saved.progress === "object") {
+      for (const [key, val] of Object.entries(saved.progress)) {
+        if (!val || typeof val !== "object") continue;
+        const t = Number.isFinite(val.t) ? Math.max(0, Math.floor(val.t)) : 0;
+        const d = Number.isFinite(val.d) ? Math.max(0, Math.floor(val.d)) : 0;
+        const done = val.done ? 1 : 0;
+        const u = Number.isFinite(val.u) ? Math.floor(val.u) : 0;
+        if (t > 0 || done) {
+          const entry = { t, d, u };
+          if (done) entry.done = 1;
+          progress[key] = entry;
+        }
+      }
+    }
+
+    // Tương thích ngược từ dữ liệu v1 (chỉ có history & part/id/time).
+    if (saved.history && typeof saved.history === "object") {
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const [part, info] of Object.entries(saved.history)) {
+        if (!info || !Number.isFinite(Number(info.id))) continue;
+        const key = progressKey(part, Number(info.id));
+        const time = Math.max(0, Math.floor(Number(info.time) || 0));
+        if (!progress[key] && time > 0) {
+          progress[key] = { t: time, d: 0, u: nowSec };
+        }
+      }
+    }
+
+    if (saved.part && Number.isFinite(Number(saved.id))) {
+      const key = progressKey(saved.part, Number(saved.id));
+      const time = Math.max(0, Math.floor(Number(saved.time) || 0));
+      if (!progress[key] && time > 0) {
+        progress[key] = { t: time, d: 0, u: Math.floor(Date.now() / 1000) };
+      }
+    }
+
+    state.progress = progress;
+  }
+
+  function pruneProgressMap(maxEntries = MAX_PROGRESS_ENTRIES) {
+    const keys = Object.keys(state.progress);
+    if (keys.length <= maxEntries) return;
+
+    keys.sort((a, b) => (state.progress[b]?.u || 0) - (state.progress[a]?.u || 0));
+    const pruned = {};
+    for (let i = 0; i < maxEntries; i += 1) {
+      pruned[keys[i]] = state.progress[keys[i]];
+    }
+    state.progress = pruned;
+  }
+
+  function updateEpisodeProgress(part, id, currentSec, durationSec, markDone = false) {
+    const key = progressKey(part, id);
+    const prev = state.progress[key];
+    const t = Math.max(0, Math.floor(Number.isFinite(currentSec) ? currentSec : 0));
+    const d = Number.isFinite(durationSec) && durationSec > 0
+      ? Math.floor(durationSec)
+      : (prev?.d || 0);
+
+    const reachedEnd = markDone || (d > 0 && (t / d >= COMPLETE_RATIO || d - t <= COMPLETE_REMAINING_SEC));
+    // Giữ trạng thái "Đã nghe" nếu người dùng mới bấm vào tập cũ (chưa nghe quá 5s).
+    const keepPrevDone = Boolean(prev?.done) && t < 5;
+    const done = reachedEnd || keepPrevDone ? 1 : 0;
+
+    if (t === 0 && !done && !prev) {
+      return null;
+    }
+
+    const finalTime = markDone && d > 0 ? d : t;
+    const entry = {
+      t: finalTime,
+      d,
+      u: Math.floor(Date.now() / 1000)
+    };
+    if (done) entry.done = 1;
+
+    const prevDone = prev?.done ? 1 : 0;
+    state.progress[key] = entry;
+
+    if (state.sheetOpen && state.renderedPart === part) {
+      updateSingleRowProgress(id, entry);
+      if (prevDone !== done || (!prev && finalTime > 0)) {
+        updateSheetProgressSummary();
+      }
+    }
+
+    return entry;
+  }
+
   let saveDebounceTimer = null;
 
-  function scheduleSaveState(force = false) {
+  function scheduleSaveState(force = false, markDone = false) {
     if (force) {
       clearTimeout(saveDebounceTimer);
       saveDebounceTimer = null;
-      saveState(true);
+      saveState(true, markDone);
       return;
     }
 
     if (saveDebounceTimer !== null) return;
     saveDebounceTimer = setTimeout(() => {
       saveDebounceTimer = null;
-      saveState(false);
+      saveState(false, false);
     }, 1000);
   }
 
-  function saveState(force = false) {
+  function writeStoragePayload(payload) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      return true;
+    } catch {
+      // Nếu đầy bộ nhớ (QuotaExceededError), cắt gọn lịch sử cũ và thử lại 1 lần.
+      pruneProgressMap(400);
+      payload.progress = state.progress;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  function saveState(force = false, markDone = false) {
     if (!state.current) return;
 
-    const second = Number.isFinite(dom.audio.currentTime)
-      ? Math.floor(dom.audio.currentTime)
-      : 0;
     const now = Date.now();
+    if (!force && now - state.lastSaveAt < SAVE_INTERVAL_MS) return;
 
-    if (!force && second === state.lastSavedSecond) return;
-    if (!force && now - state.lastSaveAt < 5000) return;
+    // Nếu audio chưa tải xong metadata, giữ nguyên pendingSeek để tránh ghi đè 0.
+    const rawTime = state.isAudioReady
+      ? (Number.isFinite(dom.audio.currentTime) ? dom.audio.currentTime : 0)
+      : state.pendingSeek;
+    const duration = state.isAudioReady && Number.isFinite(dom.audio.duration) && dom.audio.duration > 0
+      ? Math.floor(dom.audio.duration)
+      : (getEpisodeProgress(state.current.part, state.current.id)?.d || 0);
+    const second = Math.max(0, Math.floor(rawTime));
+
+    const entry = updateEpisodeProgress(state.current.part, state.current.id, second, duration, markDone);
+    const doneFlag = entry?.done ? 1 : 0;
+    const savedTime = markDone && duration > 0 ? duration : second;
+
+    const signature = `${state.current.part}|${state.current.id}|${savedTime}|${duration}|${state.currentRate}|${state.autoNext ? 1 : 0}|${doneFlag}`;
+    if (signature === state.lastSavedSignature) return;
 
     state.history[state.current.part] = {
       id: state.current.id,
-      time: second
+      time: savedTime
     };
 
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        part: state.current.part,
-        id: state.current.id,
-        time: second,
-        rate: state.currentRate,
-        autoNext: state.autoNext,
-        history: state.history
-      }));
-      state.lastSavedSecond = second;
+    pruneProgressMap(MAX_PROGRESS_ENTRIES);
+
+    const ok = writeStoragePayload({
+      v: STORAGE_VERSION,
+      part: state.current.part,
+      id: state.current.id,
+      time: savedTime,
+      rate: state.currentRate,
+      autoNext: state.autoNext,
+      history: state.history,
+      progress: state.progress
+    });
+
+    if (ok) {
+      state.lastSavedSignature = signature;
       state.lastSaveAt = now;
-    } catch {
-      // Bỏ qua nếu bộ nhớ trình duyệt bị khóa hoặc đầy.
     }
   }
 
@@ -209,6 +370,7 @@
   }
 
   function setLoadingState(loading) {
+    if (state.isLoadingAudio === loading) return;
     state.isLoadingAudio = loading;
     dom.loadingSpinner.classList.toggle("hidden", !loading);
     if (loading) {
@@ -249,7 +411,7 @@
   }
 
   /* ============================================================
-     ẢNH NỀN NGẪU NHIÊN FULL MÀN HÌNH
+     ẢNH NỀN NGẪU NHIÊN FULL MÀN HÌNH (KHÔNG CHẶN KHỞI ĐỘNG)
   ============================================================ */
   function normalizeBgPath(file) {
     const trimmed = String(file || "").trim();
@@ -262,7 +424,7 @@
 
   async function loadBackgroundManifest() {
     try {
-      const res = await fetch(BACKGROUND_MANIFEST_URL, { cache: "no-cache" });
+      const res = await fetch(BACKGROUND_MANIFEST_URL, { cache: "default" });
       if (!res.ok) return;
       const data = await res.json();
       if (!Array.isArray(data)) return;
@@ -289,8 +451,11 @@
     state.currentBackground = nextSrc;
 
     if (dom.bgBackdropImg && dom.bgBackdropImg.getAttribute("src") !== nextSrc) {
-      dom.bgBackdropImg.style.opacity = "0.2";
+      dom.bgBackdropImg.style.opacity = "0.25";
       dom.bgBackdropImg.onload = () => {
+        dom.bgBackdropImg.style.opacity = "1";
+      };
+      dom.bgBackdropImg.onerror = () => {
         dom.bgBackdropImg.style.opacity = "1";
       };
       dom.bgBackdropImg.src = nextSrc;
@@ -348,7 +513,9 @@
           .filter(item => item.src);
 
         const idxMap = new Map();
-        list.forEach((ep, idx) => idxMap.set(ep.id, idx));
+        for (let i = 0; i < list.length; i += 1) {
+          idxMap.set(list[i].id, i);
+        }
 
         state.playlists.set(part, list);
         state.episodeIndex.set(part, idxMap);
@@ -376,6 +543,7 @@
       return;
     }
 
+    // Lưu tiến độ tập trước trước khi chuyển.
     scheduleSaveState(true);
 
     const token = ++state.playbackToken;
@@ -387,8 +555,11 @@
       activeMetadataHandler = null;
     }
 
+    const targetSeek = Math.max(0, Math.floor(Number(seekTo) || 0));
     state.current = ep;
     state.part = ep.part;
+    state.isAudioReady = false;
+    state.pendingSeek = targetSeek;
 
     if (isSwitchingEpisode) {
       pickRandomBackground();
@@ -402,8 +573,13 @@
     updateMediaSessionMetadata(ep);
     updateStepButtons();
 
-    // Reset thanh tiến trình ngay khi chuyển tập.
-    updateProgressUI(0, 0);
+    // Hiển thị trước tiến độ đã lưu nếu có duration cached để tránh giật về 0:00.
+    const cachedProg = getEpisodeProgress(ep.part, ep.id);
+    if (targetSeek > 0 && cachedProg?.d > 0) {
+      updateProgressUI(Math.min(targetSeek, cachedProg.d), cachedProg.d, true);
+    } else {
+      updateProgressUI(0, 0, true);
+    }
 
     dom.audio.pause();
     dom.audio.playbackRate = state.currentRate;
@@ -417,14 +593,26 @@
     activeMetadataHandler = async () => {
       if (token !== state.playbackToken) return;
 
-      // Khẳng định lại tốc độ phát vì một số trình duyệt reset về 1.0 khi đổi src.
       dom.audio.playbackRate = state.currentRate;
 
-      if (seekTo > 0 && Number.isFinite(dom.audio.duration) && dom.audio.duration > 0) {
-        applySeek(Math.min(seekTo, dom.audio.duration));
+      const duration = Number.isFinite(dom.audio.duration) && dom.audio.duration > 0
+        ? dom.audio.duration
+        : 0;
+
+      if (targetSeek > 0 && duration > 0) {
+        const safeSeek = Math.min(targetSeek, Math.max(0, duration - 1));
+        try {
+          dom.audio.currentTime = safeSeek;
+        } catch {
+          // Bỏ qua nếu trình duyệt chưa cho seek.
+        }
+        updateProgressUI(safeSeek, duration, true);
       } else {
-        updateProgressUI(dom.audio.currentTime || 0, dom.audio.duration);
+        updateProgressUI(dom.audio.currentTime || 0, duration, true);
       }
+
+      state.isAudioReady = true;
+      state.pendingSeek = 0;
 
       if (autoPlay) {
         try {
@@ -447,11 +635,15 @@
     dom.audio.addEventListener("loadedmetadata", activeMetadataHandler, { once: true });
     dom.audio.load();
 
-    // Cập nhật danh sách tập ở chế độ O(1) nếu đang hiển thị cùng phần.
-    if (state.renderedPart === ep.part && prevPart === ep.part) {
-      updateActiveEpisodeRow();
-    } else if (state.renderedPart === ep.part) {
-      renderEpisodeList(true);
+    // Cập nhật danh sách tập ở chế độ O(1) nếu đang mở và hiển thị cùng phần.
+    if (state.sheetOpen) {
+      if (state.renderedPart === ep.part && prevPart === ep.part) {
+        updateActiveEpisodeRow();
+      } else if (state.renderedPart === ep.part) {
+        renderEpisodeList(true);
+      }
+    } else {
+      state.sheetDirty = true;
     }
   }
 
@@ -482,7 +674,9 @@
     const idx = state.episodeIndex.get(part)?.get(state.current.id) ?? -1;
     const target = list[idx + delta];
     if (target) {
-      playEpisode(target, 0, true);
+      const prog = getEpisodeProgress(target.part, target.id);
+      const resumeSec = prog && !isProgressDone(prog) ? prog.t : 0;
+      playEpisode(target, resumeSec, true);
     }
   }
 
@@ -524,7 +718,7 @@
   });
 
   dom.audio.addEventListener("ended", () => {
-    scheduleSaveState(true);
+    scheduleSaveState(true, true);
 
     if (state.timerMode === "end") {
       clearTimer();
@@ -537,29 +731,50 @@
   });
 
   /* ============================================================
-     THANH TIẾN TRÌNH & TUA AUDIO (POINTER EVENTS + RAF)
+     THANH TIẾN TRÌNH & TUA AUDIO (GPU-ONLY + CACHE DOM)
   ============================================================ */
   let isDraggingSeek = false;
   let seekTargetRatio = 0;
   let seekRafId = null;
+  let cachedSeekRect = null;
+  let lastUiCurSec = -1;
+  let lastUiRemSec = -1;
+  let lastUiAriaPct = -1;
+  let lastSheetProgressSec = -1;
 
-  function updateProgressUI(currentSec, totalSec) {
+  function updateProgressUI(currentSec, totalSec, forceText = false) {
     const valid = Number.isFinite(totalSec) && totalSec > 0;
     const ratio = valid ? Math.min(1, Math.max(0, currentSec / totalSec)) : 0;
     const percent = ratio * 100;
 
     dom.progressFill.style.transform = `scaleX(${ratio})`;
-    dom.progressThumb.style.left = `${percent}%`;
-    dom.progressBar.setAttribute("aria-valuenow", String(Math.round(percent)));
+    dom.progressThumbTrack.style.transform = `translate3d(${percent}%, 0, 0)`;
+
+    const roundedPct = Math.round(percent);
+    if (forceText || roundedPct !== lastUiAriaPct) {
+      lastUiAriaPct = roundedPct;
+      dom.progressBar.setAttribute("aria-valuenow", String(roundedPct));
+    }
 
     if (valid) {
-      dom.curTimeLabel.textContent = formatTime(currentSec);
-      dom.remTimeLabel.textContent = `-${formatTime(Math.max(0, totalSec - currentSec))}`;
+      const curFloor = Math.floor(currentSec);
+      const remFloor = Math.floor(Math.max(0, totalSec - currentSec));
+
+      if (forceText || curFloor !== lastUiCurSec) {
+        lastUiCurSec = curFloor;
+        dom.curTimeLabel.textContent = formatTime(curFloor);
+      }
+      if (forceText || remFloor !== lastUiRemSec) {
+        lastUiRemSec = remFloor;
+        dom.remTimeLabel.textContent = `-${formatTime(remFloor)}`;
+      }
       if (isDraggingSeek) {
         dom.seekTooltip.textContent = formatTime(currentSec);
         dom.seekTooltip.style.left = `${percent}%`;
       }
-    } else {
+    } else if (forceText || lastUiCurSec !== -2) {
+      lastUiCurSec = -2;
+      lastUiRemSec = -2;
       dom.curTimeLabel.textContent = "0:00";
       dom.remTimeLabel.textContent = "-0:00";
     }
@@ -567,12 +782,34 @@
 
   dom.audio.addEventListener("timeupdate", () => {
     if (isDraggingSeek) return;
-    updateProgressUI(dom.audio.currentTime, dom.audio.duration);
+
+    // Khi tab/màn hình ẩn: vẫn lên lịch lưu tiến độ nhưng bỏ qua cập nhật DOM.
+    if (document.hidden) {
+      scheduleSaveState(false);
+      return;
+    }
+
+    const cur = dom.audio.currentTime || 0;
+    const dur = dom.audio.duration;
+    updateProgressUI(cur, dur);
+
+    // Cập nhật tiến độ trực tiếp trên dòng đang phát nếu danh sách tập đang mở (tối đa 1 lần/giây).
+    const curSec = Math.floor(cur);
+    if (state.sheetOpen && state.current && state.renderedPart === state.current.part && curSec !== lastSheetProgressSec) {
+      lastSheetProgressSec = curSec;
+      const liveEntry = updateEpisodeProgress(state.current.part, state.current.id, curSec, dur, false);
+      if (liveEntry) {
+        updateSingleRowProgress(state.current.id, liveEntry);
+      }
+    }
+
     scheduleSaveState(false);
   });
 
   dom.audio.addEventListener("durationchange", () => {
-    updateProgressUI(dom.audio.currentTime || 0, dom.audio.duration);
+    if (!document.hidden) {
+      updateProgressUI(dom.audio.currentTime || 0, dom.audio.duration, true);
+    }
     syncMediaPositionState();
   });
 
@@ -586,13 +823,13 @@
       // Bỏ qua nếu trình duyệt chưa sẵn sàng seek.
     }
 
-    updateProgressUI(clamped, dom.audio.duration);
+    updateProgressUI(clamped, dom.audio.duration, true);
     syncMediaPositionState();
-    scheduleSaveState(false);
+    scheduleSaveState(true);
   }
 
   function getRatioFromPointer(e) {
-    const rect = dom.progressBar.getBoundingClientRect();
+    const rect = cachedSeekRect || dom.progressBar.getBoundingClientRect();
     if (!rect.width) return 0;
     return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
   }
@@ -610,10 +847,11 @@
   dom.progressBar.addEventListener("pointerdown", (e) => {
     if (!Number.isFinite(dom.audio.duration) || dom.audio.duration <= 0) return;
     isDraggingSeek = true;
+    cachedSeekRect = dom.progressBar.getBoundingClientRect();
     dom.progressBar.classList.add("dragging");
     dom.progressBar.setPointerCapture(e.pointerId);
     seekTargetRatio = getRatioFromPointer(e);
-    updateProgressUI(seekTargetRatio * dom.audio.duration, dom.audio.duration);
+    updateProgressUI(seekTargetRatio * dom.audio.duration, dom.audio.duration, true);
   });
 
   dom.progressBar.addEventListener("pointermove", (e) => {
@@ -625,6 +863,7 @@
   function finishSeekDrag(e) {
     if (!isDraggingSeek) return;
     isDraggingSeek = false;
+    cachedSeekRect = null;
     dom.progressBar.classList.remove("dragging");
     if (dom.progressBar.hasPointerCapture(e.pointerId)) {
       dom.progressBar.releasePointerCapture(e.pointerId);
@@ -666,7 +905,7 @@
   });
 
   /* ============================================================
-     DOCK: TỐC ĐỘ PHÁT & HẸN GIỜ TẮT
+     DOCK: TỐC ĐỘ PHÁT & HẸN GIỜ TẮT (ÍT WAKEUP, CHỐNG TRÔI GIỜ)
   ============================================================ */
   function openDock(tab = "speed") {
     state.activeDockTab = tab;
@@ -731,7 +970,12 @@
     }
   });
 
+  let lastTimerLabel = "";
+
   function updateTimerUI(label) {
+    if (label === lastTimerLabel) return;
+    lastTimerLabel = label;
+
     if (label) {
       dom.timerInlineBadge.textContent = label;
       dom.timerInlineBadge.classList.remove("hidden");
@@ -758,31 +1002,40 @@
   }
 
   function clearTimer() {
-    clearInterval(state.timerIntervalId);
+    clearTimeout(state.timerTimeoutId);
+    clearInterval(state.timerRefreshId);
     state.timerMode = null;
-    state.timerIntervalId = null;
-    state.timerRemainingSec = 0;
+    state.timerEndAt = 0;
+    state.timerTimeoutId = null;
+    state.timerRefreshId = null;
     updateTimerUI("");
     dom.openSpeedModalBtn.classList.toggle("is-active", state.currentRate !== 1);
   }
 
+  function refreshCountdownTimer() {
+    if (!state.timerEndAt) return;
+    const remainingMs = state.timerEndAt - Date.now();
+    if (remainingMs <= 0) {
+      dom.audio.pause();
+      clearTimer();
+      showStatus("Đã hết thời gian hẹn giờ.");
+      return;
+    }
+    const mins = Math.ceil(remainingMs / 60000);
+    updateTimerUI(`${mins}p`);
+  }
+
   function setTimerMinutes(min) {
     clearTimer();
+    const durationMs = min * 60 * 1000;
     state.timerMode = String(min);
-    state.timerRemainingSec = min * 60;
+    state.timerEndAt = Date.now() + durationMs;
     updateTimerUI(`${min}p`);
     dom.openSpeedModalBtn.classList.add("is-active");
 
-    state.timerIntervalId = setInterval(() => {
-      state.timerRemainingSec -= 1;
-      if (state.timerRemainingSec <= 0) {
-        dom.audio.pause();
-        clearTimer();
-        showStatus("Đã hết thời gian hẹn giờ.");
-      } else {
-        updateTimerUI(`${Math.ceil(state.timerRemainingSec / 60)}p`);
-      }
-    }, 1000);
+    state.timerTimeoutId = setTimeout(refreshCountdownTimer, durationMs);
+    // Chỉ cập nhật nhãn mỗi 15 giây thay vì mỗi 1 giây để tiết kiệm CPU.
+    state.timerRefreshId = setInterval(refreshCountdownTimer, 15000);
   }
 
   function setTimerEndEpisode() {
@@ -807,7 +1060,7 @@
   });
 
   /* ============================================================
-     DANH SÁCH TẬP & CHUYỂN PLAYLIST
+     DANH SÁCH TẬP, TIẾN ĐỘ TỪNG CHƯƠNG & CHUYỂN PLAYLIST
   ============================================================ */
   function renderPartTabs() {
     const fragment = document.createDocumentFragment();
@@ -844,35 +1097,139 @@
     return marker;
   }
 
+  function formatProgressBadgeText(entry) {
+    if (!entry) return "";
+    if (isProgressDone(entry)) return "✓ Đã nghe";
+    if (entry.t <= 0) return "";
+    if (entry.d > 0) {
+      const pct = Math.min(99, Math.max(1, Math.round((entry.t / entry.d) * 100)));
+      return `${formatTime(entry.t)} / ${formatTime(entry.d)} (${pct}%)`;
+    }
+    return `Đã nghe ${formatTime(entry.t)}`;
+  }
+
+  function applyRowProgress(refs, entry) {
+    if (!refs) return;
+    const done = isProgressDone(entry);
+    const hasProgress = Boolean(entry && (done || entry.t > 0));
+
+    refs.row.classList.toggle("is-completed", done);
+
+    if (!hasProgress) {
+      if (refs.badge) {
+        refs.badge.textContent = "";
+        refs.badge.classList.remove("is-done");
+      }
+      if (refs.bar) {
+        refs.bar.remove();
+        refs.bar = null;
+        refs.barFill = null;
+      }
+      return;
+    }
+
+    refs.badge.textContent = formatProgressBadgeText(entry);
+    refs.badge.classList.toggle("is-done", done);
+
+    const ratio = done
+      ? 1
+      : (entry.d > 0 ? Math.min(1, Math.max(0.02, entry.t / entry.d)) : 0.08);
+
+    if (!refs.bar) {
+      const bar = document.createElement("span");
+      bar.className = "sheet-ep-bar";
+      bar.setAttribute("aria-hidden", "true");
+
+      const fill = document.createElement("span");
+      fill.className = "sheet-ep-bar-fill";
+      bar.appendChild(fill);
+
+      refs.info.appendChild(bar);
+      refs.bar = bar;
+      refs.barFill = fill;
+    }
+
+    refs.barFill.classList.toggle("is-done", done);
+    refs.barFill.style.transform = `scaleX(${ratio})`;
+  }
+
+  function updateSingleRowProgress(epId, entry) {
+    const refs = state.renderedRows.get(epId);
+    if (refs) {
+      applyRowProgress(refs, entry);
+    }
+  }
+
+  function updateSheetProgressSummary() {
+    const list = state.playlists.get(state.part) || [];
+    const total = list.length;
+
+    if (!total) {
+      dom.sheetProgressText.textContent = "Tiến độ: 0 / 0 tập";
+      dom.sheetProgressPercent.textContent = "0%";
+      dom.sheetProgressFill.style.transform = "scaleX(0)";
+      return;
+    }
+
+    let completed = 0;
+    let inProgress = 0;
+
+    for (let i = 0; i < total; i += 1) {
+      const entry = getEpisodeProgress(state.part, list[i].id);
+      if (!entry) continue;
+      if (isProgressDone(entry)) {
+        completed += 1;
+      } else if (entry.t > 0) {
+        inProgress += 1;
+      }
+    }
+
+    const ratio = completed / total;
+    const pct = Math.round(ratio * 100);
+    const inProgSuffix = inProgress > 0 ? ` · ${inProgress} đang nghe` : "";
+
+    dom.sheetProgressText.textContent = `Đã nghe ${completed} / ${total} tập${inProgSuffix}`;
+    dom.sheetProgressPercent.textContent = `${pct}%`;
+    dom.sheetProgressFill.style.transform = `scaleX(${ratio})`;
+  }
+
   function updateActiveEpisodeRow() {
-    const prev = dom.epListContainer.querySelector(".sheet-ep-item.active");
-    if (prev) {
-      prev.classList.remove("active");
-      prev.setAttribute("aria-current", "false");
-      prev.querySelector(".sheet-ep-playing")?.remove();
+    if (state.activeRowId !== null) {
+      const prevRefs = state.renderedRows.get(state.activeRowId);
+      if (prevRefs) {
+        prevRefs.row.classList.remove("active");
+        prevRefs.row.setAttribute("aria-current", "false");
+        prevRefs.row.querySelector(".sheet-ep-playing")?.remove();
+      }
+      state.activeRowId = null;
     }
 
     if (!state.current || state.current.part !== state.part) return;
 
-    const next = dom.epListContainer.querySelector(
-      `.sheet-ep-item[data-id="${state.current.id}"]`
-    );
-    if (next) {
-      next.classList.add("active");
-      next.setAttribute("aria-current", "true");
-      next.appendChild(createPlayingIndicator());
+    const nextRefs = state.renderedRows.get(state.current.id);
+    if (nextRefs) {
+      nextRefs.row.classList.add("active");
+      nextRefs.row.setAttribute("aria-current", "true");
+      nextRefs.row.appendChild(createPlayingIndicator());
+      state.activeRowId = state.current.id;
     }
   }
 
   function renderEpisodeList(force = false) {
     const query = dom.sheetSearchInput.value.trim().toLocaleLowerCase("vi");
 
-    if (!force && state.renderedPart === state.part && state.renderedQuery === query) {
+    if (!force && !state.sheetDirty && state.renderedPart === state.part && state.renderedQuery === query) {
+      updateSheetProgressSummary();
       return;
     }
 
     state.renderedPart = state.part;
     state.renderedQuery = query;
+    state.sheetDirty = false;
+    state.renderedRows.clear();
+    state.activeRowId = null;
+
+    updateSheetProgressSummary();
 
     const fullList = state.playlists.get(state.part) || [];
     const list = query
@@ -892,8 +1249,11 @@
     const fragment = document.createDocumentFragment();
     const curId = state.current?.part === state.part ? state.current.id : null;
 
-    for (const ep of list) {
+    for (let i = 0; i < list.length; i += 1) {
+      const ep = list[i];
       const isCur = curId === ep.id;
+      const entry = getEpisodeProgress(ep.part, ep.id);
+
       const row = document.createElement("button");
       row.type = "button";
       row.className = `sheet-ep-item${isCur ? " active" : ""}`;
@@ -907,17 +1267,31 @@
       title.className = "sheet-ep-title";
       title.textContent = ep.title;
 
+      const subRow = document.createElement("span");
+      subRow.className = "sheet-ep-sub-row";
+
       const sub = document.createElement("span");
       sub.className = "sheet-ep-sub";
       sub.textContent = `Chương ${ep.chapter_start} – ${ep.chapter_end}`;
 
-      info.append(title, sub);
+      const badge = document.createElement("span");
+      badge.className = "sheet-ep-progress-badge";
+
+      subRow.append(sub, badge);
+      info.append(title, subRow);
       row.appendChild(info);
+
+      const refs = { row, info, badge, bar: null, barFill: null };
+      if (entry) {
+        applyRowProgress(refs, entry);
+      }
 
       if (isCur) {
         row.appendChild(createPlayingIndicator());
+        state.activeRowId = ep.id;
       }
 
+      state.renderedRows.set(ep.id, refs);
       fragment.appendChild(row);
     }
 
@@ -928,27 +1302,28 @@
     if (!PLAYLIST_MAP.has(part)) return;
 
     state.part = part;
+    state.sheetDirty = true;
     updateActiveTabHighlight(part);
 
     try {
       await loadPart(part);
       showStatus("");
     } catch {
-      renderEpisodeList(true);
+      if (state.sheetOpen) renderEpisodeList(true);
       return;
     }
 
-    renderEpisodeList(true);
-
-    if (dom.bottomSheet.classList.contains("open")) {
+    // Chỉ render danh sách DOM khi Bottom Sheet đang mở để tiết kiệm RAM/CPU.
+    if (state.sheetOpen) {
+      renderEpisodeList(true);
       scrollToActiveEpisode(false);
     }
   }
 
   function scrollToActiveEpisode(smooth = true) {
-    const activeItem = dom.epListContainer.querySelector(".sheet-ep-item.active");
-    if (activeItem) {
-      activeItem.scrollIntoView({
+    const activeRefs = state.activeRowId !== null ? state.renderedRows.get(state.activeRowId) : null;
+    if (activeRefs) {
+      activeRefs.row.scrollIntoView({
         block: "center",
         behavior: smooth ? "smooth" : "auto"
       });
@@ -956,6 +1331,17 @@
   }
 
   function openSheet() {
+    state.sheetOpen = true;
+    // Đồng bộ tiến độ tập hiện tại trước khi hiển thị danh sách.
+    if (state.current && state.isAudioReady) {
+      updateEpisodeProgress(
+        state.current.part,
+        state.current.id,
+        dom.audio.currentTime || 0,
+        dom.audio.duration,
+        false
+      );
+    }
     renderEpisodeList();
     dom.bottomSheet.classList.add("open");
     dom.bottomSheet.setAttribute("aria-hidden", "false");
@@ -963,6 +1349,7 @@
   }
 
   function closeSheet() {
+    state.sheetOpen = false;
     dom.bottomSheet.classList.remove("open");
     dom.bottomSheet.setAttribute("aria-hidden", "true");
   }
@@ -976,10 +1363,16 @@
     const ep = idx !== undefined ? list[idx] : null;
 
     if (ep) {
-      const savedPartHistory = state.history[ep.part];
-      const resumeSec = savedPartHistory && savedPartHistory.id === ep.id
-        ? Number(savedPartHistory.time || 0)
-        : 0;
+      const prog = getEpisodeProgress(ep.part, ep.id);
+      let resumeSec = 0;
+      if (prog && !isProgressDone(prog) && prog.t > 0) {
+        resumeSec = prog.t;
+      } else if (!prog) {
+        const savedPartHistory = state.history[ep.part];
+        if (savedPartHistory && savedPartHistory.id === ep.id) {
+          resumeSec = Number(savedPartHistory.time || 0);
+        }
+      }
       playEpisode(ep, resumeSec, true);
       closeSheet();
     }
@@ -1085,16 +1478,25 @@
   });
 
   /* ============================================================
-     LƯU TRẠNG THÁI KHI RỜI TRANG
+     LƯU TRẠNG THÁI & ĐỒNG BỘ KHI CHUYỂN TAB / RỜI TRANG
   ============================================================ */
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") scheduleSaveState(true);
+    if (document.hidden) {
+      scheduleSaveState(true);
+    } else {
+      if (state.current && state.isAudioReady) {
+        updateProgressUI(dom.audio.currentTime || 0, dom.audio.duration, true);
+      }
+      if (state.timerEndAt) {
+        refreshCountdownTimer();
+      }
+    }
   });
   window.addEventListener("pagehide", () => scheduleSaveState(true));
   window.addEventListener("beforeunload", () => scheduleSaveState(true));
 
   /* ============================================================
-     KHỞI TẠO TRÌNH PHÁT
+     KHỞI TẠO TRÌNH PHÁT (SONG SONG, KHÔNG CHẶN)
   ============================================================ */
   (async function init() {
     const saved = readSavedState();
@@ -1103,6 +1505,7 @@
     if (saved.history && typeof saved.history === "object") {
       state.history = saved.history;
     }
+    hydrateProgressFromSaved(saved);
 
     if (typeof saved.autoNext === "boolean") {
       state.autoNext = saved.autoNext;
@@ -1114,8 +1517,12 @@
     updateHeaderMeta(initPart);
     updateStepButtons();
 
-    await loadBackgroundManifest();
-    pickRandomBackground();
+    // Tải manifest ảnh nền song song, không chặn việc tải playlist & audio.
+    loadBackgroundManifest().then(() => {
+      if (state.backgrounds.length > 1) {
+        pickRandomBackground();
+      }
+    });
 
     try {
       await switchPart(initPart);
@@ -1129,7 +1536,10 @@
     const target = (targetId && list.find(x => x.id === Number(targetId))) || list[0];
 
     if (target) {
-      const resumeTime = Number(saved.time ?? state.history[initPart]?.time ?? 0);
+      const prog = getEpisodeProgress(initPart, target.id);
+      const resumeTime = prog && !isProgressDone(prog)
+        ? prog.t
+        : Number(saved.time ?? state.history[initPart]?.time ?? 0);
       await playEpisode(target, resumeTime, false);
     }
   })();

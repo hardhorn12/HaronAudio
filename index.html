@@ -7,11 +7,12 @@
   <title>Haron Audio</title>
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>">
+  <link rel="apple-touch-icon" sizes="180x180" href="./background/icon_tn.png">
 </head>
 <body>
   <!-- ẢNH NỀN FULL MÀN HÌNH (RANDOM TỪ FOLDER background/) -->
   <div class="app-bg" aria-hidden="true">
-    <img id="bgBackdropImg" src="./background/tn.jpg" alt="">
+    <img id="bgBackdropImg" src="./background/tn.jpg" alt="" decoding="async" fetchpriority="low">
     <div class="app-bg-scrim"></div>
   </div>
 
@@ -56,7 +57,9 @@
             <div class="slider-track">
               <div class="slider-fill" id="progressFill"></div>
             </div>
-            <div class="slider-thumb" id="progressThumb"></div>
+            <div class="slider-thumb-track" id="progressThumbTrack">
+              <div class="slider-thumb" id="progressThumb"></div>
+            </div>
           </div>
           <div class="time-row">
             <span id="curTimeLabel">0:00</span>
@@ -173,6 +176,15 @@
         </div>
         <div class="sheet-header">
           <div class="sheet-tabs" id="sheetTabs" role="tablist" aria-label="Chọn truyện / phần"></div>
+          <div class="sheet-progress-summary" id="sheetProgressSummary">
+            <div class="sheet-progress-meta">
+              <span id="sheetProgressText">Tiến độ: 0 / 0 tập</span>
+              <span id="sheetProgressPercent">0%</span>
+            </div>
+            <div class="sheet-progress-rail" aria-hidden="true">
+              <div class="sheet-progress-fill" id="sheetProgressFill"></div>
+            </div>
+          </div>
           <div class="sheet-search-row">
             <div class="sheet-search">
               <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">

@@ -8,7 +8,7 @@
   --accent-soft: rgba(96, 165, 250, 0.2);
   --accent-green: #22c55e;
   --progress-rail: rgba(255, 255, 255, 0.28);
-  --sheet-bg: rgba(18, 21, 28, 0.94);
+  --sheet-bg: rgba(16, 19, 26, 0.97);
   --dock-bg: #151820;
   --safe-top: env(safe-area-inset-top, 16px);
   --safe-bottom: env(safe-area-inset-bottom, 16px);
@@ -48,7 +48,7 @@ html, body {
   object-fit: cover;
   object-position: center;
   display: block;
-  transition: opacity 0.45s ease, transform 8s ease-out;
+  transition: opacity 0.35s ease;
 }
 
 .app-bg-scrim {
@@ -104,8 +104,8 @@ html, body {
   padding: 7px 15px;
   border-radius: 999px;
   background: var(--surface-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--border-subtle);
   color: var(--text-white);
   cursor: pointer;
@@ -295,20 +295,30 @@ html, body {
   border-radius: 999px;
   transform-origin: left center;
   transform: scaleX(0);
+}
+
+.slider-thumb-track {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform: translate3d(0%, 0, 0);
+}
+
+.slider-container.dragging .slider-fill,
+.slider-container.dragging .slider-thumb-track {
   will-change: transform;
 }
 
 .slider-thumb {
   position: absolute;
   top: 50%;
-  left: 0%;
+  left: 0;
   width: 14px;
   height: 14px;
   background-color: #ffffff;
   border-radius: 50%;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
   transform: translate(-50%, -50%) scale(0.95);
-  will-change: left, transform;
   pointer-events: none;
   transition: transform 0.15s ease;
 }
@@ -374,7 +384,6 @@ html, body {
   justify-content: center;
   position: relative;
   border-radius: 50%;
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
   transition: transform 0.12s ease, opacity 0.15s ease, background-color 0.15s ease;
 }
 
@@ -464,8 +473,8 @@ html, body {
 
 .tool-btn {
   background: var(--surface-glass);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--border-subtle);
   color: var(--text-white);
   padding: 7px 14px;
@@ -504,8 +513,8 @@ html, body {
 
 .action-btn {
   background: var(--surface-glass);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--border-subtle);
   color: var(--text-white);
   cursor: pointer;
@@ -532,21 +541,23 @@ html, body {
 .dock-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(6px);
+  background: rgba(0, 0, 0, 0.62);
   z-index: 50;
   display: flex;
   align-items: flex-end;
   justify-content: center;
   padding-bottom: calc(var(--safe-bottom) + 14px);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.2s ease, visibility 0s linear 0.2s;
 }
 
 .dock-backdrop.open {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition: opacity 0.2s ease, visibility 0s linear 0s;
 }
 
 .dock-panel {
@@ -656,19 +667,21 @@ html, body {
   align-items: center;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 0.2s ease;
+  visibility: hidden;
+  transition: opacity 0.2s ease, visibility 0s linear 0.2s;
 }
 
 .bottom-sheet.open {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition: opacity 0.2s ease, visibility 0s linear 0s;
 }
 
 .sheet-scrim {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.68);
 }
 
 .sheet-content {
@@ -676,8 +689,6 @@ html, body {
   width: 100%;
   max-width: 540px;
   background-color: var(--sheet-bg);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
   border-top-left-radius: 24px;
   border-top-right-radius: 24px;
   border-top: 1px solid rgba(255, 255, 255, 0.12);
@@ -688,6 +699,7 @@ html, body {
   transform: translateY(100%);
   transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
   padding-bottom: var(--safe-bottom);
+  contain: layout style;
 }
 
 .bottom-sheet.open .sheet-content {
@@ -748,6 +760,44 @@ html, body {
   background: #ffffff;
   color: #111318;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.sheet-progress-summary {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.sheet-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-progress-rail {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.sheet-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent-green) 100%);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.25s ease;
 }
 
 .sheet-search-row {
@@ -856,7 +906,7 @@ html, body {
   background: transparent;
   border: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  padding: 12px 12px;
+  padding: 11px 12px;
   border-radius: 12px;
   cursor: pointer;
   text-align: left;
@@ -864,7 +914,8 @@ html, body {
   color: inherit;
   transition: background-color 0.15s;
   content-visibility: auto;
-  contain-intrinsic-size: 62px;
+  contain-intrinsic-size: auto 66px;
+  contain: layout style paint;
 }
 
 .sheet-ep-info {
@@ -888,6 +939,10 @@ html, body {
   font-weight: 700;
 }
 
+.sheet-ep-item.is-completed:not(.active) .sheet-ep-title {
+  color: rgba(255, 255, 255, 0.72);
+}
+
 .sheet-ep-title {
   font-size: 14.5px;
   font-weight: 500;
@@ -897,10 +952,55 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.sheet-ep-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 3px;
+}
+
 .sheet-ep-sub {
   font-size: 12px;
   color: var(--text-dim);
-  margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-ep-progress-badge {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sheet-ep-progress-badge.is-done {
+  color: var(--accent-green);
+}
+
+.sheet-ep-bar {
+  width: 100%;
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.sheet-ep-bar-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+.sheet-ep-bar-fill.is-done {
+  background: var(--accent-green);
 }
 
 .sheet-ep-playing {
@@ -914,26 +1014,28 @@ html, body {
 
 .eq-bar {
   width: 3px;
-  height: 5px;
+  height: 14px;
   background: var(--accent);
   border-radius: 2px;
+  transform-origin: bottom center;
+  transform: scaleY(0.35);
 }
 
-.player-container.is-playing .sheet-ep-playing .eq-bar {
+.player-container.is-playing .bottom-sheet.open .sheet-ep-playing .eq-bar {
   animation: eqBounce 0.8s ease-in-out infinite alternate;
 }
 
-.player-container.is-playing .sheet-ep-playing .eq-bar:nth-child(2) {
+.player-container.is-playing .bottom-sheet.open .sheet-ep-playing .eq-bar:nth-child(2) {
   animation-delay: 0.2s;
 }
 
-.player-container.is-playing .sheet-ep-playing .eq-bar:nth-child(3) {
+.player-container.is-playing .bottom-sheet.open .sheet-ep-playing .eq-bar:nth-child(3) {
   animation-delay: 0.4s;
 }
 
 @keyframes eqBounce {
-  0% { height: 4px; }
-  100% { height: 14px; }
+  0% { transform: scaleY(0.28); }
+  100% { transform: scaleY(1); }
 }
 
 /* ============================================================
@@ -948,8 +1050,7 @@ html, body {
   max-width: min(88vw, 390px);
   padding: 10px 16px;
   border-radius: 12px;
-  background: rgba(18, 20, 26, 0.94);
-  backdrop-filter: blur(10px);
+  background: rgba(18, 20, 26, 0.96);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
   color: #ffffff;
@@ -957,13 +1058,24 @@ html, body {
   font-weight: 500;
   text-align: center;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
 }
 
 .player-status.visible {
   opacity: 1;
+  visibility: visible;
   transform: translateX(-50%) translateY(0);
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* ============================================================
