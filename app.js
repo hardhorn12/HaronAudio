@@ -4,6 +4,11 @@
 (() => {
   "use strict";
 
+  // Đánh dấu chế độ standalone trên iOS/PWA để CSS phủ kín toàn màn hình.
+  if (window.navigator.standalone === true || window.matchMedia?.("(display-mode: standalone)").matches) {
+    document.documentElement.classList.add("is-standalone");
+  }
+
   const PLAYLISTS = [
     {
       id: "P1",
